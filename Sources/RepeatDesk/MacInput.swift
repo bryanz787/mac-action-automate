@@ -263,7 +263,6 @@ final class MacInput {
     }
 
     func validate(_ recording: Recording) throws {
-        let bounds = displayBounds()
         var previous: Double = 0
         guard recording.duration.isFinite, recording.duration >= 0 else { throw InputFailure("The recording duration is invalid.") }
         for step in recording.events {
@@ -271,10 +270,7 @@ final class MacInput {
                 throw InputFailure("The recording contains invalid timing.")
             }
             previous = step.offset
-            let event = try decoded(step)
-            if pointerTypes.contains(event.type) && !bounds.contains(where: { $0.contains(event.location) }) {
-                throw InputFailure("“\(recording.name)” includes a position outside the connected displays. Reconnect or rearrange the displays before playing it.")
-            }
+            _ = try decoded(step)
         }
     }
 

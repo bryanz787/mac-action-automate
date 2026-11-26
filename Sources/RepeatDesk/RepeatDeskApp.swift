@@ -54,7 +54,6 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         workspace.addObserver(self, selector: #selector(locked), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(locked), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(locked), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         showWindow()
     }
 
@@ -134,11 +133,6 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func stopFromMenu() { model.stop(cutoff: menuCutoff) }
     @objc private func locked() { model.interrupt("The Mac locked or went to sleep. Start again when you’re ready.") }
-    @objc private func displaysChanged() {
-        if model.phase == .running || model.phase == .preparing {
-            model.interrupt("The display layout changed. Check the screen positions and start again.")
-        }
-    }
     @objc private func activated(_ note: Notification) {
         model.track(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
     }

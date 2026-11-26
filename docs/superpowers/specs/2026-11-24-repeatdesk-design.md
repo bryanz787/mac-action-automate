@@ -40,7 +40,7 @@ The proposed global manual stop shortcut is **Control–Option–Period**. It wo
 
 Request macOS input permissions when the user first tries a feature that needs them. Explain how to enable the relevant permission in System Settings, and check again when the user returns. Honor macOS secure input. End capture or playback if secure input prevents normal operation, explain the interruption and allow the user to keep the part captured before it. Write recordings to local disk only when the user chooses Save, and keep recorded input out of logs. [Apple's macOS input permission overview](https://developer.apple.com/videos/play/wwdc2019/701/?time=1995)
 
-Replay uses the current display arrangement. Check all recorded positions before posting the first event. If any position falls outside the connected displays, leave the pointer where it is and explain which recording cannot run. Interrupt playback if the display layout changes mid-run. Stop an active operation on sleep or screen lock. During cancellation or interruption, release any synthetic input still held down. A fresh start is required after waking.
+Replay posts recorded pointer coordinates and continues through display layout changes, including coordinates outside the current display bounds. Stop an active operation on sleep or screen lock. During cancellation or interruption, release any synthetic input still held down. A fresh start is required after waking.
 
 ## Builder decisions and verification
 
