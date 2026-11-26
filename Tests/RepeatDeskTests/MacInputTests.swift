@@ -73,8 +73,11 @@ final class MacInputTests: XCTestCase {
         XCTAssertEqual(recording.duration, 0.5)
     }
 
-    func testPreflightRejectsScrollInDisplayGapAndUnsupportedEvent() throws {
-        let input = MacInput(displayBounds: { [CGRect(x: -100, y: 0, width: 100, height: 100), CGRect(x: 0, y: 50, width: 100, height: 100)] })
+    func testDisplayChangesAllowOffscreenReplayAndStillRejectUnsupportedEvents() throws {
+        var displays = [CGRect(x: -100, y: 0, width: 100, height: 100), CGRect(x: 0, y: 50, width: 100, height: 100)]
+        var emitted = [CGEvent]()
+        let input = MacInput(emit: { emitted.append($0.copy()!) },
+                             displayBounds: { displays }, secureInput: { false })
         let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -11, wheel2: 0, wheel3: 0)!
         func validate() throws {
             try input.validate(Recording(id: UUID(), name: "Two displays", duration: 1, events: [step(scroll)]))
@@ -82,7 +85,12 @@ final class MacInputTests: XCTestCase {
         scroll.location = CGPoint(x: -50, y: 25)
         XCTAssertNoThrow(try validate())
         scroll.location = CGPoint(x: 50, y: 25)
-        XCTAssertThrowsError(try validate())
+        XCTAssertNoThrow(try validate())
+        try input.post(step(scroll))
+        displays = [CGRect(x: 0, y: 0, width: 20, height: 20)]
+        XCTAssertNoThrow(try validate())
+        try input.post(step(scroll))
+        XCTAssertEqual(emitted.map(\.location), [CGPoint(x: 50, y: 25), CGPoint(x: 50, y: 25)])
         scroll.location = CGPoint(x: 50, y: 75)
         scroll.type = .tabletPointer
         XCTAssertThrowsError(try validate())
