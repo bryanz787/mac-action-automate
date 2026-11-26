@@ -4,23 +4,7 @@ import Combine
 
 enum AppMode: String, Codable { case click, action }
 enum AppPhase { case idle, armed, recording, positioning, preparing, running }
-enum PermissionKind {
-    case accessibility, monitoring
-
-    func isGranted() -> Bool {
-        switch self {
-        case .accessibility: return CGPreflightPostEventAccess()
-        case .monitoring: return CGPreflightListenEventAccess()
-        }
-    }
-
-    func request() -> Bool {
-        switch self {
-        case .accessibility: return CGRequestPostEventAccess()
-        case .monitoring: return CGRequestListenEventAccess()
-        }
-    }
-}
+enum PermissionKind { case accessibility, monitoring }
 
 enum PlaybackStart {
     case keepFocus, focusLastApp, positionPointer
@@ -46,7 +30,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var status = "Choose a mode and set up your run."
     @Published var notice: String?
     @Published var permission: PermissionKind?
-    @Published private(set) var needsPermissionRecovery = false
     @Published var draft: Recording?
     @Published private(set) var recordings: [Recording] = []
     @Published var selectedID: UUID?
@@ -57,8 +40,6 @@ final class AppModel: ObservableObject {
 
     private let store: RecordingStore
     private let defaults: UserDefaults
-    private let checkAccess: (PermissionKind) -> Bool
-    private let requestAccess: (PermissionKind) -> Bool
     private let input = MacInput()
     private let keys = HotKeys()
     private var lastApp: NSRunningApplication?
@@ -70,13 +51,9 @@ final class AppModel: ObservableObject {
     private var waitPrefix = ""
     private var startKeyPressed = false
 
-    init(store: RecordingStore, defaults: UserDefaults = .standard,
-         checkAccess: @escaping (PermissionKind) -> Bool = { $0.isGranted() },
-         requestAccess: @escaping (PermissionKind) -> Bool = { $0.request() }) {
+    init(store: RecordingStore, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.store = store
-        self.checkAccess = checkAccess
-        self.requestAccess = requestAccess
         func read<T: Decodable>(_ key: String, fallback: T) -> T {
             guard let data = defaults.data(forKey: key) else { return fallback }
             return (try? JSONDecoder().decode(T.self, from: data)) ?? fallback
@@ -299,10 +276,9 @@ final class AppModel: ObservableObject {
             return
         }
         let required: PermissionKind = phase == .armed || phase == .recording ? .monitoring : .accessibility
-        if !checkAccess(required) {
+        if !hasPermission(required) {
             interrupt("macOS input access changed. Restore access in System Settings to continue.")
             permission = required
-            needsPermissionRecovery = true
         } else { refreshCountdown() }
     }
 
@@ -326,34 +302,26 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    func permitted(_ kind: PermissionKind) -> Bool {
-        let repeated = permission == kind
-        var granted = checkAccess(kind)
-        var accepted = false
-        if !granted {
-            accepted = requestAccess(kind)
-            // A macOS approval can take effect on the next launch. Start and the
-            // active-run monitor must agree that this process can send events.
-            granted = checkAccess(kind)
+    private func hasPermission(_ kind: PermissionKind) -> Bool {
+        switch kind {
+        case .monitoring: return CGPreflightListenEventAccess()
+        case .accessibility: return CGPreflightPostEventAccess()
         }
-        permission = granted ? nil : kind
-        needsPermissionRecovery = !granted && (repeated || accepted)
-        return granted
     }
 
-    func retryPermission() {
-        guard let permission else { return }
-        if permitted(permission) {
-            notice = nil
-            status = permission == .monitoring ? "Input access confirmed. Arm recording when ready." : "Click access confirmed. You can start playback."
+    private func permitted(_ kind: PermissionKind) -> Bool {
+        if hasPermission(kind) { permission = nil; return true }
+        permission = kind
+        switch kind {
+        case .monitoring: _ = CGRequestListenEventAccess()
+        case .accessibility: _ = CGRequestPostEventAccess()
         }
+        refreshPermissions()
+        return permission == nil
     }
 
     func refreshPermissions() {
-        if let permission, checkAccess(permission) {
-            self.permission = nil
-            needsPermissionRecovery = false
-        }
+        if let permission, hasPermission(permission) { self.permission = nil }
     }
 
     func openPermissionSettings() {

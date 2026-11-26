@@ -29,13 +29,6 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Read-only diagnostic for checking the installed app's own grant via Launch Services.
-        if CommandLine.arguments.contains("--check-click-access") {
-            let allowed = PermissionKind.accessibility.isGranted()
-            if !allowed { model.permission = .accessibility }
-            let state = allowed ? "granted" : "not granted"
-            FileHandle.standardOutput.write(Data("RepeatDesk click access: \(state)\n".utf8))
-        }
         configureMainMenu()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 660),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],

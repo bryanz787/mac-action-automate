@@ -137,25 +137,13 @@ struct MainView: View {
                 .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
             }
             if let permission = model.permission {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(permission == .accessibility ? "Allow RepeatDesk to send clicks and keystrokes in Privacy & Security → Accessibility." : "Allow RepeatDesk to record input in Privacy & Security → Input Monitoring.", systemImage: "lock.shield")
-                    if model.needsPermissionRecovery {
-                        Text("Already enabled? Quit RepeatDesk with ⌘Q and reopen the copy below. If macOS still denies access, remove the old RepeatDesk entry in Settings and add this app.")
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(Bundle.main.bundleURL.path)
-                            .foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                    HStack {
-                        Button("Open Settings", action: model.openPermissionSettings)
-                        Button("Check Again", action: model.retryPermission)
-                        if model.needsPermissionRecovery {
-                            Button("Show App in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-                            }
-                        }
-                    }
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "lock.shield")
+                    Text(permission == .accessibility ? "Allow Accessibility access in System Settings to continue." : "Allow Input Monitoring in System Settings to continue.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Open Settings", action: model.openPermissionSettings)
+                    Button("Check Again", action: model.refreshPermissions)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .font(.callout)
                 .padding(10)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
