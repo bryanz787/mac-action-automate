@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. User requested cheaper implementers and verification only at the end; defer all test runs and reviews to Task 3.
 
-**Goal:** Add a bounded recording library with row actions and global boundary pause/immediate stop for Action playback.
+**Goal:** Add a bounded recording library with row actions and global pause and stop controls for Action playback. See the [November 29 follow-up](2026-11-29-immediate-pause.md) for the immediate-pause implementation.
 
 **Architecture:** Reuse RecordingStore and RunEngine, adding a pause controller to freeze waits and exclude paused time from duration. Keep Carbon shortcuts for existing behavior; use a tagged-event-aware interception path for Action Command-P/Command-S so recorded chords still reach their target. Present the same state in the window and menu bar.
 
@@ -21,7 +21,7 @@
 ## Review Focus
 
 - Pausing during an interval/countdown preserves remaining wait; duration excludes only actual paused time.
-- A pending pause on the last repetition completes normally; zero interval still permits user input.
+- An interrupted repetition restarts from its beginning. A zero interval still permits user input.
 - Stop while paused cannot leak a continuation/task or leave held input down.
 - Synthetic Command-P/Command-S bypass replay controls while manual chords are consumed globally.
 - Rename/delete on an unselected row operates on its stable ID and preserves playback selection and drafts.
@@ -30,9 +30,9 @@
 
 **Files:** `Sources/RepeatDesk/RunCore.swift`, `AppModel.swift`, `HotKeys.swift`, `MacInput.swift`; matching tests under `Tests/RepeatDeskTests/` (new focused files allowed).
 
-**Interfaces:** Expose `AppPhase.paused`, `AppModel.pauseRequested: Bool`, `AppModel.canPause: Bool`, `AppModel.togglePause(fromMenu: Bool = false)`, `renameRecording(id: UUID, name: String)`, `deleteRecording(id: UUID)`. Keep existing model functions for compatibility if used by old UI/tests. `.running` remains phase during a pending pause; publish pauseRequested separately. Provide an optional pause controller to RunEngine.run so existing callers are unchanged.
+**Interfaces:** Expose `AppPhase.paused`, `AppModel.canPause: Bool`, `AppModel.togglePause(fromMenu: Bool = false)`, `renameRecording(id: UUID, name: String)`, `deleteRecording(id: UUID)`. Keep existing model functions for compatibility if used by old UI/tests. Provide an optional pause controller to RunEngine.run.
 
-- [ ] Add regression cases for boundary pause and request cancellation, duration freeze, remaining waits, final repetition, immediate cancellation during a pause, and zero intervals. Add pure event-filter tests for generated/manual chords and key repeat. Add multiple-recording persistence and unselected-row rename/delete tests.
+- [ ] Add regression cases for immediate pause, repetition restart, duration freeze, remaining waits, immediate cancellation during a pause, and zero intervals. Add pure event-filter tests for generated/manual chords and key repeat. Add multiple-recording persistence and unselected-row rename/delete tests.
 - [ ] Implement a small monotonic-clock pause controller used only for Action runs; surface state/progress without reconstructing a cancelled run. All cancellation paths release input and clear controller/shortcut state.
 - [ ] Add global Action pause/stop interception that passes generatedTag events and suppresses physical control chords; retain the Carbon emergency stop and report registration failures. Keep permission checks unchanged.
 - [ ] Add model commands and ID-specific row actions, refusing mutation while busy and preserving unrelated selection/drafts.
@@ -42,11 +42,11 @@
 
 **Files:** `Sources/RepeatDesk/MainView.swift`, `RepeatDeskApp.swift`.
 
-**Interfaces:** Consume Task 1 model functions above. Pause label is Resume when `.paused`, Cancel pause when `pauseRequested`, otherwise Pause. Window calls togglePause(); menu calls togglePause(fromMenu: true).
+**Interfaces:** Consume Task 1 model functions above. Show Resume when `.paused` and Pause otherwise. The window calls `togglePause()`. The menu calls `togglePause(fromMenu: true)`.
 
 - [ ] Replace the expanding library with a roughly five-row scrolling rectangle, preserving empty/draft states and existing visual tokens. Pencil/trash buttons align at the far right, outside the row-selection button.
 - [ ] Store rename/delete target IDs in view state so confirmation applies to the intended row. Keep delete confirmation and draft protection; disable interaction during active/paused operation.
-- [ ] Add Pause/Cancel pause/Resume and Stop to main window/menu bar; update exhaustive phase switches, indicator text, shortcut help and progress presentation.
+- [ ] Add Pause, Resume and Stop to the main window and menu bar. Update phase switches, indicator text, shortcut help and progress presentation.
 - [ ] Write a short implementation report; no test runs, build or review at this stage.
 
 ### Task 3: Final verification and release

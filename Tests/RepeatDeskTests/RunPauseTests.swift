@@ -4,68 +4,79 @@ import XCTest
 
 final class RunPauseTests: XCTestCase {
     @MainActor
-    func testPendingPauseFinishesTheSequenceAndWaitsTheFullIntervalOnResume() async throws {
+    func testResumeRetriesTheInterruptedRepetitionWithoutAnotherInterval() async throws {
         let pause = RunPauseController()
-        let reachedPause = expectation(description: "Paused at the repetition boundary")
-        let clock = ContinuousClock()
-        let recording = Recording(id: UUID(), name: "Sequence", duration: 0.06, events: [
-            RecordedStep(offset: 0, data: Data([1])),
-            RecordedStep(offset: 0.03, data: Data([2])),
-        ])
-        var delivered: [Data] = []
-        var firstFinished = false
-        var secondStarted: ContinuousClock.Instant?
-        pause.onChange = { state in
-            if state == .paused {
-                XCTAssertTrue(firstFinished)
-                XCTAssertEqual(delivered, [Data([1]), Data([2])])
-                reachedPause.fulfill()
-            }
-        }
-
+        let interrupted = expectation(description: "Second repetition was interrupted")
+        var repetitions: [Int] = []
+        var intervals: [Int] = []
+        var attempts = 0
         let run = Task {
-            try await RunEngine.run(options: RunOptions(repetitions: 2, startDelay: 0, interval: 0.08),
-                                    pause: pause, progress: { _ in }, repetition: {
-                if firstFinished {
-                    secondStarted = clock.now
-                    return
+            try await RunEngine.run(options: RunOptions(repetitions: 2, startDelay: 0, interval: 0.05),
+                                    pause: pause, progress: { progress in
+                switch progress {
+                case .repetition(let number): repetitions.append(number)
+                case .interval(let completed): intervals.append(completed)
+                case .countdown: XCTFail("A zero start delay should not count down")
                 }
-                try await RunEngine.sequence(recording) { step in
-                    delivered.append(step.data)
-                    if step.data == Data([1]) {
-                        pause.toggle()
-                        XCTAssertEqual(pause.state, .pending)
-                    }
+            }, repetition: {
+                attempts += 1
+                if attempts == 2 {
+                    defer { interrupted.fulfill() }
+                    pause.toggle()
+                    try Task.checkCancellation()
+                    XCTFail("Pause must cancel the active repetition")
                 }
-                firstFinished = true
             })
         }
         defer { run.cancel() }
-        await fulfillment(of: [reachedPause], timeout: 2)
-        let resumedAt = clock.now
+        await fulfillment(of: [interrupted], timeout: 2)
+        XCTAssertEqual(pause.state, .paused)
+        XCTAssertEqual(attempts, 2)
         pause.toggle()
         try await run.value
 
-        let start = try XCTUnwrap(secondStarted)
-        XCTAssertGreaterThanOrEqual(resumedAt.duration(to: start), .milliseconds(75))
+        XCTAssertEqual(repetitions, [1, 2, 2])
+        XCTAssertEqual(intervals, [1])
     }
 
     @MainActor
-    func testSecondRequestCancelsAPendingPause() async throws {
+    func testRapidPauseAndResumeDiscardsAnAttemptThatReturnsAfterCleanup() async throws {
         let pause = RunPauseController()
-        var states: [RunPauseController.State] = []
-        var count = 0
-        pause.onChange = { states.append($0) }
-        try await RunEngine.run(options: RunOptions(repetitions: 2, startDelay: 0, interval: 0),
+        var attempts = 0
+        var firstCleanedUp = false
+        try await RunEngine.run(options: RunOptions(startDelay: 0, interval: 0),
                                 pause: pause, progress: { _ in }, repetition: {
-            count += 1
-            if count == 1 {
+            attempts += 1
+            if attempts == 1 {
+                pause.toggle()
+                pause.toggle()
+                await Task.yield()
+                firstCleanedUp = true
+            } else {
+                XCTAssertTrue(firstCleanedUp)
+            }
+        })
+        XCTAssertEqual(attempts, 2)
+    }
+
+    @MainActor
+    func testRapidPauseFromProgressDiscardsTheAttemptBeforeItStarts() async throws {
+        let pause = RunPauseController()
+        var announced: [Int] = []
+        var posted = 0
+        try await RunEngine.run(options: RunOptions(startDelay: 0, interval: 0),
+                                pause: pause, progress: { progress in
+            guard case .repetition(let number) = progress else { return }
+            announced.append(number)
+            if announced.count == 1 {
                 pause.toggle()
                 pause.toggle()
             }
+        }, repetition: {
+            posted += 1
         })
-        XCTAssertEqual(states, [.pending, .active])
-        XCTAssertEqual(count, 2)
+        XCTAssertEqual(announced, [1, 1])
+        XCTAssertEqual(posted, 1)
     }
 
     @MainActor
@@ -141,31 +152,54 @@ final class RunPauseTests: XCTestCase {
     }
 
     @MainActor
-    func testPendingPauseNeverBlocksCountOrDurationCompletion() async throws {
-        let options = [
-            RunOptions(startDelay: 0, interval: 0),
-            RunOptions(limit: .duration, duration: 0.03, startDelay: 0, interval: 0),
-        ]
-        for settings in options {
-            let pause = RunPauseController()
-            var states: [RunPauseController.State] = []
-            var completed = 0
-            pause.onChange = { state in
-                states.append(state)
-                if state == .paused { pause.toggle() }
-            }
-            try await RunEngine.run(options: settings, pause: pause, progress: { _ in }, repetition: {
-                completed += 1
-                pause.toggle()
-                if settings.limit == .duration {
-                    try await Task.sleep(for: .milliseconds(50))
+    func testResumeWithNoDurationLeftFinishesWithoutRestarting() async throws {
+        let pause = RunPauseController()
+        let paused = expectation(description: "Paused an active repetition after the deadline")
+        var attempts = 0
+        pause.onChange = { state in
+            if state == .paused { paused.fulfill() }
+        }
+        let run = Task {
+            try await RunEngine.run(options: RunOptions(limit: .duration, duration: 0.08, startDelay: 0, interval: 0),
+                                    pause: pause, progress: { _ in }, repetition: {
+                attempts += 1
+                try await Task.sleep(for: .milliseconds(120))
+                if attempts == 1 {
+                    pause.toggle()
+                    try Task.checkCancellation()
                 }
             })
-            XCTAssertEqual(completed, 1)
-            XCTAssertTrue(states.contains(.pending))
-            XCTAssertFalse(states.contains(.paused))
-            pause.onChange = nil
         }
+        defer { run.cancel() }
+        await fulfillment(of: [paused], timeout: 2)
+        XCTAssertEqual(pause.state, .paused)
+        pause.toggle()
+        try await run.value
+        XCTAssertEqual(attempts, 1)
+    }
+
+    @MainActor
+    func testPauseDoesNotSwallowAnUnrelatedRepetitionError() async {
+        enum PlaybackError: Error { case failed }
+        let pause = RunPauseController()
+        let finished = expectation(description: "Repetition error ended the run")
+        let run = Task {
+            defer { finished.fulfill() }
+            do {
+                try await RunEngine.run(options: RunOptions(startDelay: 0, interval: 0),
+                                        pause: pause, progress: { _ in }, repetition: {
+                    pause.toggle()
+                    throw PlaybackError.failed
+                })
+                XCTFail("Expected the repetition error")
+            } catch PlaybackError.failed {
+                XCTAssertEqual(pause.state, .active)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+        defer { run.cancel() }
+        await fulfillment(of: [finished], timeout: 1)
     }
 
     @MainActor
@@ -223,20 +257,47 @@ final class RunPauseTests: XCTestCase {
     }
 
     @MainActor
-    func testStopCancelsPausedZeroIntervalBeforeAnotherRepetition() async {
-        let pause = RunPauseController()
-        let reachedPause = expectation(description: "Paused with a zero interval")
-        let cancelled = expectation(description: "Stop completed while paused")
-        var count = 0
-        pause.onChange = { state in
-            if state == .paused { reachedPause.fulfill() }
+    func testStopCancelsAnActiveRepetition() async {
+        let started = expectation(description: "Repetition started")
+        let cancelled = expectation(description: "Stop completed during repetition")
+        let run = Task {
+            defer { cancelled.fulfill() }
+            do {
+                try await RunEngine.run(options: RunOptions(startDelay: 0, interval: 0),
+                                        pause: RunPauseController(), progress: { _ in }, repetition: {
+                    started.fulfill()
+                    try await Task.sleep(for: .seconds(5))
+                    XCTFail("Stop must cancel the repetition task")
+                })
+                XCTFail("Expected Stop to cancel the run")
+            } catch is CancellationError {
+                XCTAssertTrue(Task.isCancelled)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
         }
+        defer { run.cancel() }
+        await fulfillment(of: [started], timeout: 2)
+        run.cancel()
+        await fulfillment(of: [cancelled], timeout: 1)
+    }
+
+    @MainActor
+    func testPauseInterruptsTrailingTimeAndStopCancelsThePausedRun() async throws {
+        let pause = RunPauseController()
+        let interrupted = expectation(description: "Paused without waiting for trailing time")
+        let cancelled = expectation(description: "Stop completed while paused")
+        let recording = Recording(id: UUID(), name: "Trailing time", duration: 5,
+                                  events: [RecordedStep(offset: 0, data: Data([1]))])
+        var count = 0
         let run = Task {
             do {
                 try await RunEngine.run(options: RunOptions(repetitions: 2, startDelay: 0, interval: 0),
                                         pause: pause, progress: { _ in }, repetition: {
                     count += 1
-                    if count == 1 { pause.toggle() }
+                    defer { interrupted.fulfill() }
+                    try await RunEngine.sequence(recording) { _ in pause.toggle() }
+                    XCTFail("Pause must discard trailing time")
                 })
                 XCTFail("Expected Stop to cancel the run")
             } catch is CancellationError {
@@ -247,7 +308,9 @@ final class RunPauseTests: XCTestCase {
             cancelled.fulfill()
         }
         defer { run.cancel() }
-        await fulfillment(of: [reachedPause], timeout: 2)
+        await fulfillment(of: [interrupted], timeout: 1)
+        XCTAssertEqual(pause.state, .paused)
+        try await Task.sleep(for: .milliseconds(20))
         run.cancel()
         await fulfillment(of: [cancelled], timeout: 1)
     }

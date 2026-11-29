@@ -57,6 +57,50 @@ final class MacInputTests: XCTestCase {
         XCTAssertEqual(filter.handle(commandP), .perform(.pause))
     }
 
+    @MainActor
+    func testPauseReleasesHeldInputImmediatelyAndReplaysFromTheBeginning() async throws {
+        var emitted = [CGEventType]()
+        let input = MacInput(emit: { emitted.append($0.type) }, pointer: { CGPoint(x: 21, y: 35) },
+                             secureInput: { false })
+        let pause = RunPauseController(releaseHeldInput: input.releaseHeld)
+        let unwound = expectation(description: "Interrupted attempt unwound")
+        let keyDown = step(key(.keyDown, 0, 10))
+        let mouseDown = step(mouse(.leftMouseDown, 10))
+        var keyUp = step(key(.keyUp, 0, 11))
+        var mouseUp = step(mouse(.leftMouseUp, 11))
+        keyUp.offset = 0.04
+        mouseUp.offset = 0.05
+        let recording = Recording(id: UUID(), name: "Held input", duration: 0.10,
+                                  events: [keyDown, mouseDown, keyUp, mouseUp])
+        var attempts = 0
+        let run = Task {
+            try await RunEngine.run(options: RunOptions(startDelay: 0, interval: 0), pause: pause,
+                                    progress: { _ in }, repetition: {
+                attempts += 1
+                defer {
+                    input.releaseHeld()
+                    if attempts == 1 { unwound.fulfill() }
+                }
+                try await RunEngine.sequence(recording) { event in
+                    try input.post(event)
+                    if attempts == 1, event.data == mouseDown.data {
+                        pause.toggle()
+                        XCTAssertEqual(emitted, [.keyDown, .leftMouseDown, .leftMouseUp, .keyUp])
+                    }
+                }
+            })
+        }
+        defer { run.cancel() }
+        await fulfillment(of: [unwound], timeout: 1)
+        XCTAssertEqual(pause.state, .paused)
+        XCTAssertEqual(emitted, [.keyDown, .leftMouseDown, .leftMouseUp, .keyUp])
+        pause.toggle()
+        try await run.value
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(emitted, [.keyDown, .leftMouseDown, .leftMouseUp, .keyUp,
+                                 .keyDown, .leftMouseDown, .keyUp, .leftMouseUp])
+    }
+
     func testStopChordRemovesItsCommandAndKeepsEarlierMotionAndOrdinaryR() throws {
         let capture = EventCapture(start: 10)
         capture.append(key(.keyUp, 15, 10.05, .maskCommand)) // late release from the start shortcut

@@ -34,7 +34,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var recordings: [Recording] = []
     @Published private var librarySelection: UUID?
     @Published private(set) var targetName: String?
-    @Published private(set) var pauseRequested = false
 
     var selectedID: UUID? {
         get { librarySelection }
@@ -206,7 +205,7 @@ final class AppModel: ObservableObject {
             let pause: RunPauseController?
             if sequence != nil {
                 try input.startActionControls()
-                pause = RunPauseController()
+                pause = RunPauseController(releaseHeldInput: input.releaseHeld)
             } else {
                 pause = nil
             }
@@ -215,7 +214,6 @@ final class AppModel: ObservableObject {
             actionPause = pause
             pause?.onChange = { [weak self] state in
                 guard let self, self.runID == id else { return }
-                self.pauseRequested = state == .pending
                 self.phase = state == .paused ? .paused : self.playbackPhase
                 self.refreshPlaybackStatus()
             }
@@ -321,8 +319,8 @@ final class AppModel: ObservableObject {
             }
         case .repetition(let number):
             playbackPhase = .running
-            if number == 1 && options.limit == .duration {
-                durationEnd = playbackNow.advanced(by: .seconds(options.duration))
+            if durationEnd == nil && options.limit == .duration {
+                durationEnd = actionPause?.durationDeadline ?? playbackNow.advanced(by: .seconds(options.duration))
             }
             playbackStatus = options.limit == .count ? "Repetition \(number) of \(options.repetitions)" : "Repetition \(number)"
         }
@@ -339,8 +337,6 @@ final class AppModel: ObservableObject {
         }
         if phase == .paused {
             label = "Paused · \(label)"
-        } else if pauseRequested {
-            label = "\(label) · Pausing after this repetition"
         }
         if status != label { status = label }
     }
@@ -384,7 +380,6 @@ final class AppModel: ObservableObject {
         resumeTask?.cancel()
         resumeTask = nil
         actionPause = nil
-        pauseRequested = false
         phase = .idle
     }
 

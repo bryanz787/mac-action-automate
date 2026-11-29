@@ -133,19 +133,24 @@ enum RunProgress {
 
 @MainActor
 final class RunPauseController {
-    enum State: Equatable { case active, pending, paused }
+    enum State: Equatable { case active, paused }
 
     private let clock = ContinuousClock()
+    private let releaseHeldInput: () -> Void
     private var pausedAt: ContinuousClock.Instant?
     private var pausedDuration: Duration = .zero
-    private var performingRepetition = false
+    private var activeAttempt: Task<Void, Error>?
     private var sleeper: Task<Void, Error>?
     private var resumption: CheckedContinuation<Void, Never>?
-    fileprivate var durationDeadline: ContinuousClock.Instant?
+    fileprivate(set) var durationDeadline: ContinuousClock.Instant?
 
     var onChange: ((State) -> Void)?
     private(set) var state = State.active {
         didSet { if oldValue != state { onChange?(state) } }
+    }
+
+    init(releaseHeldInput: @escaping () -> Void = {}) {
+        self.releaseHeldInput = releaseHeldInput
     }
 
     var now: ContinuousClock.Instant {
@@ -155,13 +160,13 @@ final class RunPauseController {
     func toggle() {
         switch state {
         case .active:
-            if performingRepetition {
-                state = .pending
-            } else if durationDeadline.map({ now < $0 }) != false {
-                freeze(at: now)
-            }
-        case .pending:
-            state = .active
+            let instant = now
+            guard activeAttempt != nil || durationDeadline.map({ instant < $0 }) != false else { return }
+            pausedAt = instant.advanced(by: pausedDuration)
+            activeAttempt?.cancel()
+            sleeper?.cancel()
+            releaseHeldInput()
+            state = .paused
         case .paused:
             if let pausedAt {
                 pausedDuration += pausedAt.duration(to: clock.now)
@@ -172,13 +177,32 @@ final class RunPauseController {
         }
     }
 
-    fileprivate func beginRepetition() {
-        performingRepetition = true
-    }
+    fileprivate func replayAttempt(
+        _ repetition: @escaping @MainActor () async throws -> Void,
+        starting: () -> Void
+    ) async throws -> Bool {
+        guard state == .active else { return false }
+        let attempt = Task { [self] in
+            defer { activeAttempt = nil }
+            try Task.checkCancellation()
+            try await repetition()
+        }
+        activeAttempt = attempt
+        starting()
+        let result = await withTaskCancellationHandler {
+            await attempt.result
+        } onCancel: {
+            attempt.cancel()
+        }
 
-    fileprivate func endRepetition(at boundary: ContinuousClock.Instant) {
-        performingRepetition = false
-        if state == .pending { freeze(at: boundary) }
+        try Task.checkCancellation()
+        // The attempt stays cancelled even if playback already resumed.
+        if attempt.isCancelled {
+            if case .failure(let error) = result, !(error is CancellationError) { throw error }
+            return false
+        }
+        try result.get()
+        return true
     }
 
     fileprivate func wait(until end: ContinuousClock.Instant) async throws {
@@ -210,15 +234,8 @@ final class RunPauseController {
     fileprivate func finish() {
         pausedAt = nil
         pausedDuration = .zero
-        performingRepetition = false
         durationDeadline = nil
         state = .active
-    }
-
-    private func freeze(at instant: ContinuousClock.Instant) {
-        pausedAt = instant.advanced(by: pausedDuration)
-        state = .paused
-        sleeper?.cancel()
     }
 
     private func wakeWaiter() {
@@ -235,7 +252,7 @@ enum RunEngine {
         options: RunOptions,
         pause: RunPauseController? = nil,
         progress: (RunProgress) -> Void,
-        repetition: () async throws -> Void
+        repetition: @escaping @MainActor () async throws -> Void
     ) async throws {
         defer { pause?.finish() }
         try options.validate()
@@ -256,8 +273,6 @@ enum RunEngine {
             let start = now().advanced(by: .seconds(options.startDelay))
             progress(.countdown)
             try await waitForPlayback(until: start)
-        } else if let pause, pause.state == .paused {
-            try await waitForPlayback(until: pause.now)
         }
 
         let deadline = options.limit == .duration
@@ -267,12 +282,21 @@ enum RunEngine {
         var completed = 0
         while true {
             try Task.checkCancellation()
+            if let pause, pause.state == .paused {
+                try await pause.wait(until: pause.now)
+            }
             if let deadline, now() >= deadline { return }
 
-            pause?.beginRepetition()
-            progress(.repetition(completed + 1))
-            try Task.checkCancellation()
-            try await repetition()
+            let repetitionProgress = RunProgress.repetition(completed + 1)
+            if let pause {
+                guard try await pause.replayAttempt(repetition, starting: { progress(repetitionProgress) }) else {
+                    continue
+                }
+            } else {
+                progress(repetitionProgress)
+                try Task.checkCancellation()
+                try await repetition()
+            }
             completed += 1
 
             try Task.checkCancellation()
@@ -286,7 +310,6 @@ enum RunEngine {
             if options.interval > 0 || pause != nil {
                 progress(.interval(completed))
             }
-            pause?.endRepetition(at: finishedAt)
             let intervalEnd = finishedAt.advanced(by: .seconds(options.interval))
             let waitEnd = deadline.map { min($0, intervalEnd) } ?? intervalEnd
             try await waitForPlayback(until: waitEnd)

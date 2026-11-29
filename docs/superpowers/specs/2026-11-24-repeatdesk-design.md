@@ -36,9 +36,9 @@ Begin another repetition only while time remains. Finish any repetition already 
 
 The global emergency stop shortcut is **Control–Option–Period** in both modes. Action playback also reserves **Command–P** for pause/resume and **Command–S** for immediate Stop, including when another app has focus. These shortcuts apply during countdowns, intervals and pauses, and are released when the run ends. Recorded Command–P/Command–S keystrokes still replay to the target app.
 
-During a repetition, Pause finishes that repetition before waiting. Pressing Pause again before the boundary cancels the request. When paused, Resume continues the same run and repetition count. Pausing a countdown or repeat interval freezes the remaining wait. A pause at the end of a repetition leaves the full interval to wait on resume. Paused time is excluded from the duration limit; a pending pause does not extend it. The final repetition completes the run normally rather than leaving it paused.
+During a repetition, Pause immediately releases held playback input and discards the remaining events and trailing time. Resume starts that repetition from the beginning with the same completed count and no extra countdown or interval. Pausing a countdown or repeat interval freezes the remaining wait. Active time in an interrupted attempt counts toward the duration limit. Paused time is excluded. When no time remains, Resume finishes the run.
 
-Stop cancels further events immediately and releases any keys and mouse buttons held by playback. Pause/Cancel pause/Resume and Stop are also available in the window and menu bar. Recording and playback are mutually exclusive. UI changes cannot start a second operation over the first, and library controls remain disabled while a run is active or paused.
+Stop cancels further events immediately and releases any keys and mouse buttons held by playback. Pause, Resume and Stop are available in the window and menu bar. Recording and playback are mutually exclusive. UI changes cannot start a second operation over the first, and library controls remain disabled while a run is active or paused.
 
 ## Mac integration and recovery
 

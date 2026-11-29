@@ -46,8 +46,8 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(openStatusMenu)
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
-        stateSubscription = model.$phase.combineLatest(model.$status, model.$pauseRequested).sink { [weak self] phase, status, pauseRequested in
-            self?.updateIndicator(phase, status, pauseRequested: pauseRequested)
+        stateSubscription = model.$phase.combineLatest(model.$status).sink { [weak self] phase, status in
+            self?.updateIndicator(phase, status)
         }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(activated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -84,7 +84,7 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windows
     }
 
-    private func updateIndicator(_ phase: AppPhase, _ status: String, pauseRequested: Bool) {
+    private func updateIndicator(_ phase: AppPhase, _ status: String) {
         guard let button = item?.button else { return }
         let symbol: String
         let title: String
@@ -94,7 +94,7 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         case .recording: symbol = "record.circle.fill"; title = "Recording"
         case .positioning: symbol = "cursorarrow"; title = "⌘↩ to start"
         case .preparing: symbol = "timer"; title = "Starting"
-        case .running: symbol = "repeat"; title = pauseRequested ? "Pausing" : "Running"
+        case .running: symbol = "repeat"; title = "Running"
         case .paused: symbol = "pause.fill"; title = "Paused"
         }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -137,9 +137,7 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         if model.permission != nil || model.notice != nil { showWindow() }
     }
     private var pauseLabel: String {
-        if model.phase == .paused { return "Resume (⌘P)" }
-        if model.pauseRequested { return "Cancel pause (⌘P)" }
-        return "Pause (⌘P)"
+        model.phase == .paused ? "Resume (⌘P)" : "Pause (⌘P)"
     }
     @objc private func togglePauseFromMenu() { model.togglePause(fromMenu: true) }
     @objc private func stopFromMenu() { model.stop(cutoff: menuCutoff) }

@@ -174,7 +174,7 @@ struct MainView: View {
         case .recording: return "Recording"
         case .positioning: return "Position your pointer"
         case .preparing: return "Starting"
-        case .running: return model.pauseRequested ? "Pausing" : "Running"
+        case .running: return "Running"
         case .paused: return "Paused"
         }
     }
@@ -367,9 +367,7 @@ struct MainView: View {
     }
 
     private var pauseLabel: String {
-        if model.phase == .paused { return "Resume" }
-        if model.pauseRequested { return "Cancel pause" }
-        return "Pause"
+        model.phase == .paused ? "Resume" : "Pause"
     }
 
     private var repeatControls: some View {
@@ -420,7 +418,7 @@ struct MainView: View {
     private var actionBar: some View {
         HStack {
             if model.canPause {
-                Text("⌘P pause · ⌘S stop · ⌃⌥. emergency stop")
+                Text("⌘P \(pauseLabel.lowercased()) · ⌘S stop · ⌃⌥. emergency stop")
                     .font(.callout).foregroundStyle(.secondary)
             } else if model.phase == .preparing || model.phase == .running || model.phase == .paused {
                 Text("Stop with ⌃⌥.")
