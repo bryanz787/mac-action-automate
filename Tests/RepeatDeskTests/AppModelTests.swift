@@ -40,6 +40,45 @@ final class AppModelTests: XCTestCase {
     }
 
     @MainActor
+    func testRenameAndDeleteAnUnselectedRecordingPreserveSelectionAndDraft() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = RecordingStore(directory: directory)
+        let selected = Recording(id: UUID(), name: "First", duration: 0, events: [])
+        let step = RecordedStep(offset: 0.5, data: Data([0, 1, 255]))
+        let other = Recording(id: UUID(), name: "Second", duration: 1, events: [step])
+        let draft = Recording(id: UUID(), name: "Draft", duration: 0, events: [])
+        try store.save(selected)
+        try store.save(other)
+        let model = AppModel(store: store, defaults: defaults)
+        model.draft = draft
+
+        model.renameRecording(id: other.id, name: "  Alpha  ")
+
+        XCTAssertEqual(model.selectedID, selected.id)
+        XCTAssertEqual(model.activeRecording?.id, selected.id)
+        XCTAssertEqual(model.draft?.id, draft.id)
+        let reopened = AppModel(store: store, defaults: defaults)
+        XCTAssertEqual(reopened.recordings.map(\.id), [other.id, selected.id])
+        XCTAssertEqual(reopened.recordings.map(\.name), ["Alpha", "First"])
+        let renamed = try XCTUnwrap(reopened.recordings.first)
+        XCTAssertEqual(renamed.duration, 1)
+        XCTAssertEqual(renamed.events.first?.offset, step.offset)
+        XCTAssertEqual(renamed.events.first?.data, step.data)
+
+        model.deleteRecording(id: other.id)
+
+        XCTAssertEqual(model.selectedID, selected.id)
+        XCTAssertEqual(model.draft?.id, draft.id)
+        XCTAssertEqual(try store.load().recordings.map(\.id), [selected.id])
+    }
+
+    @MainActor
     func testModeAndTimingAreRememberedIndependently() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -4,6 +4,19 @@ import Foundation
 /// Only the currently relevant chord is registered with the window server.
 final class HotKeys {
     enum Chord: UInt32 { case record = 1, stop, startClick }
+
+    enum ActionControl: Equatable {
+        case pause, stop
+
+        init?(keyCode: Int64) {
+            switch Int(keyCode) {
+            case kVK_ANSI_P: self = .pause
+            case kVK_ANSI_S: self = .stop
+            default: return nil
+            }
+        }
+    }
+
     var onKey: ((Chord, Bool, TimeInterval) -> Void)?
     private var handler: EventHandlerRef?
     private var registration: EventHotKeyRef?

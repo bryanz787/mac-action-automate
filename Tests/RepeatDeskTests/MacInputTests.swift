@@ -26,6 +26,37 @@ final class MacInputTests: XCTestCase {
         RecordedStep(offset: 0, data: event.data! as Data)
     }
 
+    func testReplayControlsConsumePhysicalChordsButPassGeneratedVersions() throws {
+        var filter = ActionShortcutFilter()
+        var emitted = [CGEvent]()
+        let input = MacInput(emit: { emitted.append($0.copy()!) }, secureInput: { false })
+        for (code, control) in [(CGKeyCode(35), HotKeys.ActionControl.pause), (CGKeyCode(1), .stop)] {
+            let down = key(.keyDown, code, 10, .maskCommand)
+            XCTAssertEqual(filter.handle(down), .perform(control))
+
+            try input.post(step(down))
+            try input.post(step(key(.keyUp, code, 11, .maskCommand)))
+            XCTAssertEqual(filter.handle(emitted[emitted.count - 2]), .pass)
+            XCTAssertEqual(filter.handle(emitted[emitted.count - 1]), .pass)
+            XCTAssertEqual(filter.handle(key(.keyUp, code, 12)), .suppress)
+            XCTAssertEqual(filter.handle(key(.keyDown, code, 13)), .pass)
+            XCTAssertEqual(filter.handle(key(.keyDown, code, 14, [.maskCommand, .maskShift])), .pass)
+        }
+    }
+
+    func testPhysicalKeyRepeatIsConsumedWithoutRetogglingPause() {
+        var filter = ActionShortcutFilter()
+        let commandP = key(.keyDown, 35, 10, .maskCommand)
+        let repeatP = key(.keyDown, 35, 11, .maskCommand)
+        repeatP.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        XCTAssertEqual(filter.handle(commandP), .perform(.pause))
+        XCTAssertEqual(filter.handle(repeatP), .suppress)
+        XCTAssertEqual(filter.handle(key(.keyUp, 35, 12)), .suppress)
+        XCTAssertEqual(filter.handle(repeatP), .suppress)
+        XCTAssertEqual(filter.handle(key(.keyUp, 35, 13)), .suppress)
+        XCTAssertEqual(filter.handle(commandP), .perform(.pause))
+    }
+
     func testStopChordRemovesItsCommandAndKeepsEarlierMotionAndOrdinaryR() throws {
         let capture = EventCapture(start: 10)
         capture.append(key(.keyUp, 15, 10.05, .maskCommand)) // late release from the start shortcut

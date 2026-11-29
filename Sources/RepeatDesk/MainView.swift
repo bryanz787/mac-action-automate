@@ -8,6 +8,8 @@ struct MainView: View {
     @State private var confirmDiscard = false
     @State private var showSave = false
     @State private var showRename = false
+    @State private var renameTargetID: UUID?
+    @State private var deleteTargetID: UUID?
     @State private var recordingName = ""
 
     private var busy: Bool { model.phase != .idle }
@@ -49,9 +51,12 @@ struct MainView: View {
         }
         .alert("Delete recording?", isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) { }
-            Button("Delete", role: .destructive) { model.deleteSelected() }
+            Button("Delete", role: .destructive) {
+                if let deleteTargetID { model.deleteRecording(id: deleteTargetID) }
+                deleteTargetID = nil
+            }
         } message: {
-            Text("This permanently deletes the selected recording.")
+            Text("This permanently deletes \(deleteTargetName).")
         }
         .alert("Discard draft?", isPresented: $confirmDiscard) {
             Button("Cancel", role: .cancel) { }
@@ -70,7 +75,10 @@ struct MainView: View {
         .alert("Rename recording", isPresented: $showRename) {
             TextField("Name", text: $recordingName)
             Button("Cancel", role: .cancel) { }
-            Button("Rename") { model.renameSelected(name: recordingName) }
+            Button("Rename") {
+                if let renameTargetID { model.renameRecording(id: renameTargetID, name: recordingName) }
+                renameTargetID = nil
+            }
                 .disabled(recordingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
@@ -112,6 +120,10 @@ struct MainView: View {
                     Text(model.status).font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if model.canPause {
+                    Button(pauseLabel) { model.togglePause() }
+                        .accessibilityIdentifier("pauseButton")
+                }
                 if busy {
                     Button("Stop", action: model.stop)
                         .keyboardShortcut(".", modifiers: [.control, .option])
@@ -120,6 +132,9 @@ struct MainView: View {
             }
             if model.phase == .preparing || model.phase == .running {
                 ProgressView().controlSize(.small)
+            } else if model.phase == .paused {
+                Label("Paused", systemImage: "pause.fill")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             if let notice = model.notice {
                 HStack(alignment: .top, spacing: 8) {
@@ -159,7 +174,8 @@ struct MainView: View {
         case .recording: return "Recording"
         case .positioning: return "Position your pointer"
         case .preparing: return "Starting"
-        case .running: return "Running"
+        case .running: return model.pauseRequested ? "Pausing" : "Running"
+        case .paused: return "Paused"
         }
     }
 
@@ -171,6 +187,7 @@ struct MainView: View {
         case .positioning: return "cursorarrow"
         case .preparing: return "timer"
         case .running: return "repeat.circle.fill"
+        case .paused: return "pause.circle.fill"
         }
     }
 
@@ -220,11 +237,10 @@ struct MainView: View {
                 .disabled(busy)
                 .accessibilityIdentifier("armRecordingButton")
             }
-            VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 0) {
                 if let draft = model.draft {
-                    recordingRow(name: "Unsaved draft", duration: draft.duration, selected: isDraftSelected) {
-                        model.selectedID = nil
-                    }
+                    draftRow(duration: draft.duration)
                     if !model.recordings.isEmpty { Divider() }
                 }
                 if model.recordings.isEmpty && model.draft == nil {
@@ -240,13 +256,14 @@ struct MainView: View {
                     .padding(16)
                 } else {
                     ForEach(model.recordings, id: \.id) { recording in
-                        recordingRow(name: recording.name, duration: recording.duration, selected: model.selectedID == recording.id) {
-                            model.selectedID = recording.id
-                        }
+                        recordingRow(recording)
                         if recording.id != model.recordings.last?.id { Divider() }
                     }
                 }
+                }
             }
+            .frame(height: libraryHeight)
+            .scrollIndicators(.automatic)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.1)))
             .disabled(busy)
@@ -255,9 +272,6 @@ struct MainView: View {
                     Button("Save Draft…") { recordingName = ""; showSave = true }
                         .accessibilityIdentifier("saveDraftButton")
                     Button("Discard…") { confirmDiscard = true }
-                } else if let selected = model.activeRecording {
-                    Button("Rename…") { recordingName = selected.name; showRename = true }
-                    Button("Delete…") { confirmDelete = true }
                 }
                 Spacer()
             }
@@ -269,22 +283,93 @@ struct MainView: View {
         }
     }
 
-    private func recordingRow(name: String, duration: Double, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                Text(name).fontWeight(selected ? .semibold : .regular)
-                Spacer()
-                Text(duration, format: .number.precision(.fractionLength(1...2)))
-                    .monospacedDigit().foregroundStyle(.secondary)
-                Text("sec").foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .contentShape(Rectangle())
+    private var deleteTargetName: String {
+        guard let deleteTargetID,
+              let recording = model.recordings.first(where: { $0.id == deleteTargetID }) else { return "this recording" }
+        return "\u{201c}\(recording.name)\u{201d}"
+    }
+
+    private var libraryHeight: CGFloat {
+        if model.recordings.isEmpty && model.draft == nil { return 76 }
+        return CGFloat(min(model.recordings.count + (model.draft == nil ? 0 : 1), 5)) * 48
+    }
+
+    private func draftRow(duration: Double) -> some View {
+        Button { model.selectedID = nil } label: {
+            rowContents(name: "Unsaved draft", duration: duration, selected: isDraftSelected)
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(name), \(duration.formatted(.number.precision(.fractionLength(1...2)))) seconds\(selected ? ", selected" : "")")
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .background(isDraftSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .accessibilityLabel("Unsaved draft, \(duration.formatted(.number.precision(.fractionLength(1...2)))) seconds\(isDraftSelected ? ", selected" : "")")
+    }
+
+    private func recordingRow(_ recording: Recording) -> some View {
+        let selected = model.selectedID == recording.id
+        return HStack(spacing: 4) {
+            Button { model.selectedID = recording.id } label: {
+                rowContents(name: recording.name, duration: recording.duration, selected: selected)
+                    .padding(.leading, 12).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(recording.name), \(recording.duration.formatted(.number.precision(.fractionLength(1...2)))) seconds\(selected ? ", selected" : "")")
+            .accessibilityHint("Select this recording for playback")
+
+            Button {
+                renameTargetID = recording.id
+                recordingName = recording.name
+                showRename = true
+            } label: {
+                Image(systemName: "pencil")
+                    .frame(width: 30, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Rename \(recording.name)")
+            .help("Rename recording")
+
+            Button {
+                deleteTargetID = recording.id
+                confirmDelete = true
+            } label: {
+                Image(systemName: "trash")
+                    .frame(width: 30, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Delete \(recording.name)")
+            .help("Delete recording")
+            .padding(.trailing, 8)
+        }
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+    }
+
+    private func rowContents(name: String, duration: Double, selected: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+            Text(name)
+                .fontWeight(selected ? .semibold : .regular)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(duration, format: .number.precision(.fractionLength(1...2)))
+                .monospacedDigit().foregroundStyle(.secondary)
+                .fixedSize()
+            Text("sec").foregroundStyle(.secondary)
+                .fixedSize()
+        }
+    }
+
+    private var pauseLabel: String {
+        if model.phase == .paused { return "Resume" }
+        if model.pauseRequested { return "Cancel pause" }
+        return "Pause"
     }
 
     private var repeatControls: some View {
@@ -334,7 +419,10 @@ struct MainView: View {
 
     private var actionBar: some View {
         HStack {
-            if model.phase == .preparing || model.phase == .running {
+            if model.canPause {
+                Text("⌘P pause · ⌘S stop · ⌃⌥. emergency stop")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if model.phase == .preparing || model.phase == .running || model.phase == .paused {
                 Text("Stop with ⌃⌥.")
                     .font(.callout).foregroundStyle(.secondary)
             } else if !busy && model.mode == .click && model.clickRun.startDelay == 0 {

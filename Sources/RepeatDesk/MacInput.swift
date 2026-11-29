@@ -7,6 +7,7 @@ private let generatedTag: Int64 = 0x5250_5444_4553_4B
 private let pointerTypes: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
                                           .rightMouseDown, .rightMouseUp, .rightMouseDragged, .scrollWheel]
 private let supportedTypes = pointerTypes + [.keyDown, .keyUp, .flagsChanged]
+private let shortcutModifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
 
 private struct InputFailure: LocalizedError {
     let errorDescription: String?
@@ -17,8 +18,28 @@ private extension CGEvent {
     var keyCode: Int64 { getIntegerValueField(.keyboardEventKeycode) }
     var isCommandChange: Bool { type == .flagsChanged && (keyCode == 54 || keyCode == 55) }
     var isRecordChord: Bool {
-        let shortcutModifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
         return type == .keyDown && keyCode == 15 && flags.intersection(shortcutModifiers) == .maskCommand
+    }
+}
+
+struct ActionShortcutFilter {
+    enum Decision: Equatable {
+        case pass, suppress, perform(HotKeys.ActionControl)
+    }
+
+    private var suppressedKeys = Set<Int64>()
+
+    mutating func handle(_ event: CGEvent) -> Decision {
+        guard event.getIntegerValueField(.eventSourceUserData) != generatedTag,
+              let control = HotKeys.ActionControl(keyCode: event.keyCode) else { return .pass }
+        if event.type == .keyUp {
+            return suppressedKeys.remove(event.keyCode) == nil ? .pass : .suppress
+        }
+        guard event.type == .keyDown else { return .pass }
+        if suppressedKeys.contains(event.keyCode) { return .suppress }
+        guard event.flags.intersection(shortcutModifiers) == .maskCommand else { return .pass }
+        suppressedKeys.insert(event.keyCode)
+        return event.getIntegerValueField(.keyboardEventAutorepeat) == 0 ? .perform(control) : .suppress
     }
 }
 
@@ -151,9 +172,11 @@ final class EventCapture {
 
 final class MacInput {
     var onInterruption: ((String) -> Void)?
+    var onActionControl: ((HotKeys.ActionControl) -> Void)?
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var capture: EventCapture?
+    private var actionFilter: ActionShortcutFilter?
     private var shortcutTime: TimeInterval?
     private let source = CGEventSource(stateID: .privateState)
     private let emit: (CGEvent) -> Void
@@ -194,31 +217,64 @@ final class MacInput {
     func startRecording() throws {
         guard capture == nil else { throw InputFailure("A recording is already active.") }
         try checkSecureInput()
-        let mask = supportedTypes.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        let callback: CGEventTapCallBack = { _, type, event, context in
+        try attachTap(types: supportedTypes, options: .listenOnly,
+                      registrationFailure: "macOS could not start recording. Check Input Monitoring in Privacy & Security.",
+                      connectionFailure: "macOS could not connect the recording session.") { _, type, event, context in
             if let context {
-                Unmanaged<MacInput>.fromOpaque(context).takeUnretainedValue().receive(type, event)
+                Unmanaged<MacInput>.fromOpaque(context).takeUnretainedValue().receiveRecording(type, event)
             }
             return Unmanaged.passUnretained(event)
         }
-        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+        shortcutTime = nil
+        capture = EventCapture(start: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func startActionControls() throws {
+        try checkSecureInput()
+        let failure = "macOS could not register Command–P and Command–S. Check RepeatDesk’s Accessibility access in Privacy & Security."
+        try attachTap(types: [.keyDown, .keyUp], options: .defaultTap,
+                      registrationFailure: failure, connectionFailure: failure) { _, type, event, context in
+            if let context {
+                let owner = Unmanaged<MacInput>.fromOpaque(context).takeUnretainedValue()
+                if owner.consumeActionEvent(type, event) { return nil }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        actionFilter = ActionShortcutFilter()
+    }
+
+    var actionControlsEnabled: Bool {
+        guard let tap, actionFilter != nil else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
+
+    func stopActionControls() {
+        guard actionFilter != nil else { return }
+        actionFilter = nil
+        detachTap()
+    }
+
+    private func attachTap(types: [CGEventType], options: CGEventTapOptions,
+                           registrationFailure: String, connectionFailure: String,
+                           callback: CGEventTapCallBack) throws {
+        guard tap == nil else { throw InputFailure(registrationFailure) }
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: options,
                                           eventsOfInterest: mask, callback: callback,
                                           userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
-            throw InputFailure("macOS could not start recording. Check Input Monitoring in Privacy & Security.")
+            throw InputFailure(registrationFailure)
         }
         guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
             CFMachPortInvalidate(tap)
-            throw InputFailure("macOS could not connect the recording session.")
+            throw InputFailure(connectionFailure)
         }
         self.tap = tap
         runLoopSource = source
-        shortcutTime = nil
-        capture = EventCapture(start: ProcessInfo.processInfo.systemUptime)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
     }
 
-    private func receive(_ type: CGEventType, _ event: CGEvent) {
+    private func receiveRecording(_ type: CGEventType, _ event: CGEvent) {
         guard capture != nil, tap != nil else { return }
         let reason: String
         if secureInput() {
@@ -231,6 +287,22 @@ final class MacInput {
         }
         detachTap()
         onInterruption?(reason)
+    }
+
+    private func consumeActionEvent(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        guard actionFilter != nil, tap != nil else { return false }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            stopActionControls()
+            onInterruption?("macOS interrupted the playback shortcuts. Start playback again when you’re ready.")
+            return false
+        }
+        switch actionFilter?.handle(event) {
+        case .perform(let control):
+            onActionControl?(control)
+            return true
+        case .suppress: return true
+        case .pass, nil: return false
+        }
     }
 
     func stopShortcutBegan(at time: TimeInterval) { shortcutTime = time }

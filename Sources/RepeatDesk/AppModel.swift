@@ -3,7 +3,7 @@ import Carbon
 import Combine
 
 enum AppMode: String, Codable { case click, action }
-enum AppPhase { case idle, armed, recording, positioning, preparing, running }
+enum AppPhase { case idle, armed, recording, positioning, preparing, running, paused }
 enum PermissionKind { case accessibility, monitoring }
 
 enum PlaybackStart {
@@ -32,11 +32,19 @@ final class AppModel: ObservableObject {
     @Published var permission: PermissionKind?
     @Published var draft: Recording?
     @Published private(set) var recordings: [Recording] = []
-    @Published var selectedID: UUID?
+    @Published private var librarySelection: UUID?
     @Published private(set) var targetName: String?
+    @Published private(set) var pauseRequested = false
+
+    var selectedID: UUID? {
+        get { librarySelection }
+        set { if phase == .idle { librarySelection = newValue } }
+    }
+
     var activeRecording: Recording? {
         selectedID.map { id in recordings.first { $0.id == id } } ?? draft
     }
+    var canPause: Bool { actionPause != nil && phase != .idle }
 
     private let store: RecordingStore
     private let defaults: UserDefaults
@@ -44,11 +52,15 @@ final class AppModel: ObservableObject {
     private let keys = HotKeys()
     private var lastApp: NSRunningApplication?
     private var runTask: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
     private var runID: UUID?
+    private var actionPause: RunPauseController?
     private var timer: Timer?
-    private var countdownEnd: TimeInterval?
-    private var durationEnd: TimeInterval?
+    private var countdownEnd: ContinuousClock.Instant?
+    private var durationEnd: ContinuousClock.Instant?
     private var waitPrefix = ""
+    private var playbackPhase = AppPhase.preparing
+    private var playbackStatus = "Preparing playback…"
     private var startKeyPressed = false
 
     init(store: RecordingStore, defaults: UserDefaults = .standard) {
@@ -64,6 +76,12 @@ final class AppModel: ObservableObject {
         actionRun = read("actionRun", fallback: RunOptions())
         keys.onKey = { [weak self] chord, down, time in self?.shortcut(chord, down: down, at: time) }
         input.onInterruption = { [weak self] reason in self?.interrupt(reason) }
+        input.onActionControl = { [weak self] control in
+            switch control {
+            case .pause: self?.togglePause(fromMenu: true)
+            case .stop: self?.stop()
+            }
+        }
         reloadLibrary()
         selectedID = recordings.first?.id
         track(NSWorkspace.shared.frontmostApplication)
@@ -103,7 +121,7 @@ final class AppModel: ObservableObject {
             return
         }
         if chord == .stop {
-            if down && (phase == .preparing || phase == .running) { stop() }
+            if down && (phase == .preparing || phase == .running || phase == .paused) { stop() }
             return
         }
         if phase == .armed {
@@ -112,7 +130,7 @@ final class AppModel: ObservableObject {
             do {
                 try input.startRecording()
                 draft = nil
-                selectedID = nil
+                librarySelection = nil
                 phase = .recording
                 status = "Recording your actions. Press ⌘R to finish."
             } catch { interrupt(error.localizedDescription) }
@@ -129,7 +147,7 @@ final class AppModel: ObservableObject {
         let previous = phase
         if previous == .recording {
             draft = input.finishRecording(cutoff: cutoff)
-            selectedID = nil
+            librarySelection = nil
         }
         runID = nil
         runTask?.cancel()
@@ -185,17 +203,33 @@ final class AppModel: ObservableObject {
                 return
             }
             try keys.register(.stop)
+            let pause: RunPauseController?
+            if sequence != nil {
+                try input.startActionControls()
+                pause = RunPauseController()
+            } else {
+                pause = nil
+            }
             let id = UUID()
             runID = id
+            actionPause = pause
+            pause?.onChange = { [weak self] state in
+                guard let self, self.runID == id else { return }
+                self.pauseRequested = state == .pending
+                self.phase = state == .paused ? .paused : self.playbackPhase
+                self.refreshPlaybackStatus()
+            }
+            playbackPhase = .preparing
+            playbackStatus = "Preparing playback…"
             phase = .preparing
-            status = "Preparing playback…"
+            status = playbackStatus
             startMonitoring()
             runTask = Task { [weak self] in
                 guard let self else { return }
                 do {
                     if let target { try await focus(target) }
                     try Task.checkCancellation()
-                    try await RunEngine.run(options: options, progress: { [self] progress in
+                    try await RunEngine.run(options: options, pause: pause, progress: { [self] progress in
                         self.updateProgress(progress, options: options)
                     }, repetition: { [self] in
                         defer { if self.runID == id { self.input.releaseHeld() } }
@@ -213,7 +247,47 @@ final class AppModel: ObservableObject {
                     interrupt(error.localizedDescription)
                 }
             }
-        } catch { notice = error.localizedDescription }
+        } catch {
+            keys.clear()
+            notice = error.localizedDescription
+        }
+    }
+
+    func togglePause(fromMenu: Bool = false) {
+        guard canPause, let pause = actionPause else { return }
+        notice = nil
+        if fromMenu || pause.state != .paused {
+            resumeTask?.cancel()
+            resumeTask = nil
+            pause.toggle()
+            return
+        }
+        guard resumeTask == nil else { return }
+        let front = NSWorkspace.shared.frontmostApplication
+        track(front)
+        if front.map({ $0.processIdentifier != NSRunningApplication.current.processIdentifier }) == true {
+            pause.toggle()
+            return
+        }
+        let failure = "Couldn’t switch to the target app. Bring it to the front and choose Resume from the RepeatDesk menu bar."
+        guard let target = lastApp, !target.isTerminated else {
+            notice = failure
+            return
+        }
+        resumeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await focus(target)
+                try Task.checkCancellation()
+                guard actionPause === pause else { return }
+                resumeTask = nil
+                pause.toggle()
+            } catch {
+                guard !Task.isCancelled, actionPause === pause else { return }
+                resumeTask = nil
+                notice = failure
+            }
+        }
     }
 
     private func focus(_ target: NSRunningApplication) async throws {
@@ -227,16 +301,18 @@ final class AppModel: ObservableObject {
         throw FocusError()
     }
 
+    private var playbackNow: ContinuousClock.Instant { actionPause?.now ?? ContinuousClock().now }
+
     private func updateProgress(_ progress: RunProgress, options: RunOptions) {
         countdownEnd = nil
         switch progress {
         case .countdown:
-            phase = .preparing
+            playbackPhase = .preparing
             waitPrefix = "Starting in"
-            countdownEnd = ProcessInfo.processInfo.systemUptime + options.startDelay
+            countdownEnd = playbackNow.advanced(by: .seconds(options.startDelay))
         case .interval(let completed):
-            phase = .running
-            let next = ProcessInfo.processInfo.systemUptime + options.interval
+            playbackPhase = .running
+            let next = playbackNow.advanced(by: .seconds(options.interval))
             waitPrefix = "Set \(completed) complete. Next set in"
             countdownEnd = next
             if let durationEnd, durationEnd <= next {
@@ -244,19 +320,28 @@ final class AppModel: ObservableObject {
                 countdownEnd = durationEnd
             }
         case .repetition(let number):
-            phase = .running
+            playbackPhase = .running
             if number == 1 && options.limit == .duration {
-                durationEnd = ProcessInfo.processInfo.systemUptime + options.duration
+                durationEnd = playbackNow.advanced(by: .seconds(options.duration))
             }
-            status = options.limit == .count ? "Repetition \(number) of \(options.repetitions)" : "Repetition \(number)"
+            playbackStatus = options.limit == .count ? "Repetition \(number) of \(options.repetitions)" : "Repetition \(number)"
         }
-        refreshCountdown()
+        if phase != .paused { phase = playbackPhase }
+        refreshPlaybackStatus()
     }
 
-    private func refreshCountdown() {
-        guard let countdownEnd else { return }
-        let left = max(0, countdownEnd - ProcessInfo.processInfo.systemUptime)
-        let label = "\(waitPrefix) \(left.formatted(.number.precision(.fractionLength(1)))) s"
+    private func refreshPlaybackStatus() {
+        var label = playbackStatus
+        if let countdownEnd {
+            let left = max(.zero, playbackNow.duration(to: countdownEnd)).components
+            let seconds = Double(left.seconds) + Double(left.attoseconds) / 1e18
+            label = "\(waitPrefix) \(seconds.formatted(.number.precision(.fractionLength(1)))) s"
+        }
+        if phase == .paused {
+            label = "Paused · \(label)"
+        } else if pauseRequested {
+            label = "\(label) · Pausing after this repetition"
+        }
         if status != label { status = label }
     }
 
@@ -279,11 +364,16 @@ final class AppModel: ObservableObject {
         if !hasPermission(required) {
             interrupt("macOS input access changed. Restore access in System Settings to continue.")
             permission = required
-        } else { refreshCountdown() }
+        } else if actionPause != nil && !input.actionControlsEnabled {
+            interrupt("macOS interrupted the playback shortcuts. Start playback again when you’re ready.")
+        } else if countdownEnd != nil {
+            refreshPlaybackStatus()
+        }
     }
 
     private func finishOperation() {
         keys.clear()
+        input.stopActionControls()
         timer?.invalidate()
         timer = nil
         countdownEnd = nil
@@ -291,6 +381,10 @@ final class AppModel: ObservableObject {
         input.releaseHeld()
         runID = nil
         runTask = nil
+        resumeTask?.cancel()
+        resumeTask = nil
+        actionPause = nil
+        pauseRequested = false
         phase = .idle
     }
 
@@ -342,12 +436,18 @@ final class AppModel: ObservableObject {
 
     func saveDraft(name: String) {
         guard phase == .idle, let draft, save(draft, name: name) else { return }
+        selectedID = draft.id
         self.draft = nil
         status = "Recording saved on this Mac."
     }
 
     func renameSelected(name: String) {
-        guard phase == .idle, selectedID != nil, let item = activeRecording else { return }
+        guard let selectedID else { return }
+        renameRecording(id: selectedID, name: name)
+    }
+
+    func renameRecording(id: UUID, name: String) {
+        guard phase == .idle, let item = recordings.first(where: { $0.id == id }) else { return }
         _ = save(item, name: name)
     }
 
@@ -359,17 +459,21 @@ final class AppModel: ObservableObject {
         do {
             try store.save(item)
             reloadLibrary()
-            selectedID = item.id
             return true
         } catch { notice = error.localizedDescription; return false }
     }
 
     func deleteSelected() {
-        guard phase == .idle, let selectedID else { return }
+        guard let selectedID else { return }
+        deleteRecording(id: selectedID)
+    }
+
+    func deleteRecording(id: UUID) {
+        guard phase == .idle, recordings.contains(where: { $0.id == id }) else { return }
         do {
-            try store.delete(selectedID)
+            try store.delete(id)
             reloadLibrary()
-            self.selectedID = draft == nil ? recordings.first?.id : nil
+            if selectedID == id { selectedID = draft == nil ? recordings.first?.id : nil }
         } catch { notice = error.localizedDescription }
     }
 

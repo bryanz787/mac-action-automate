@@ -46,8 +46,8 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(openStatusMenu)
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         }
-        stateSubscription = model.$phase.combineLatest(model.$status).sink { [weak self] phase, status in
-            self?.updateIndicator(phase, status)
+        stateSubscription = model.$phase.combineLatest(model.$status, model.$pauseRequested).sink { [weak self] phase, status, pauseRequested in
+            self?.updateIndicator(phase, status, pauseRequested: pauseRequested)
         }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(activated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -84,7 +84,7 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         NSApp.windowsMenu = windows
     }
 
-    private func updateIndicator(_ phase: AppPhase, _ status: String) {
+    private func updateIndicator(_ phase: AppPhase, _ status: String, pauseRequested: Bool) {
         guard let button = item?.button else { return }
         let symbol: String
         let title: String
@@ -94,7 +94,8 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         case .recording: symbol = "record.circle.fill"; title = "Recording"
         case .positioning: symbol = "cursorarrow"; title = "⌘↩ to start"
         case .preparing: symbol = "timer"; title = "Starting"
-        case .running: symbol = "repeat"; title = "Running"
+        case .running: symbol = "repeat"; title = pauseRequested ? "Pausing" : "Running"
+        case .paused: symbol = "pause.fill"; title = "Paused"
         }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
@@ -116,6 +117,10 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
                                      action: #selector(startFromMenu), keyEquivalent: "")
             start.target = self
             if model.mode == .action && model.activeRecording == nil { start.action = nil }
+        } else if model.canPause {
+            let pause = menu.addItem(withTitle: pauseLabel, action: #selector(togglePauseFromMenu), keyEquivalent: "")
+            pause.target = self
+            menu.addItem(withTitle: "Stop (⌘S)", action: #selector(stopFromMenu), keyEquivalent: "").target = self
         } else {
             let stop = menu.addItem(withTitle: model.phase == .armed ? "Disarm recording" : "Stop",
                                     action: #selector(stopFromMenu), keyEquivalent: "")
@@ -131,6 +136,12 @@ private final class DesktopDelegate: NSObject, NSApplicationDelegate {
         model.play(fromMenu: true)
         if model.permission != nil || model.notice != nil { showWindow() }
     }
+    private var pauseLabel: String {
+        if model.phase == .paused { return "Resume (⌘P)" }
+        if model.pauseRequested { return "Cancel pause (⌘P)" }
+        return "Pause (⌘P)"
+    }
+    @objc private func togglePauseFromMenu() { model.togglePause(fromMenu: true) }
     @objc private func stopFromMenu() { model.stop(cutoff: menuCutoff) }
     @objc private func locked() { model.interrupt("The Mac locked or went to sleep. Start again when you’re ready.") }
     @objc private func activated(_ note: Notification) {
